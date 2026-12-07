@@ -17,9 +17,11 @@ Usage:
                                                               #   scripted targets (SAP scripting ids, XPaths, selector fragments carried as literals outside captures)
   a360-export-inventory.py data    <EXPORT_DIR> [--out DIR]   # bot inventory (call edges with argument bindings) + data sources the bots read and write
 
-<EXPORT_DIR> is the export root (the folder holding `Bots/`), the `Bots/` folder itself, or any folder above it that
-contains exactly one `Bots/` tree. Bot files are extension-less JSON documents with `nodes`, `variables` and
-`packages`; `<Bot>Metadata/` folders hold the recorder's screenshots and are never read for logic.
+<EXPORT_DIR> is the export root (the folder holding `Bots/`), the `Bots/` folder itself, any folder above it that
+contains exactly one `Bots/` tree, or a folder of bot documents with no `Bots/` folder. Bot files are extension-less
+JSON documents with `nodes`, `variables` and `packages`; `<Bot>Metadata/` folders hold the recorder's screenshots and
+are never read for logic. An export that starts below the repository's `Bots/My Tasks/<folders>/` takes the folders
+above it from the repository paths its bots name - their calls, the files they read (`profile` § EXPORT names them).
 
 Which mode runs which command, and where the output goes: automation-anywhere/source-guide.md in this repository
 (command block at the top); why nothing is written beside the genome: the uipath-planner skill's Source Map contract;
@@ -35,7 +37,7 @@ action or a mode (`passwordtextAction`, `getCharacters`, `typeOfInput`, ...) are
 Bot identity: Automation 360 exports carry no numeric object ids; a bot is identified by its repository path below
 `Bots/`. The script derives a stable six-digit id from that path (CRC-32, folded into 100000-999999) so Source Map rows
 can carry `Name` (id) and the skill's check-genome.mjs can resolve the step tables' citations against the files `data`
-writes; the same export always yields the same ids.
+writes; the same export always yields the same ids, and no two bots or data sources share one (`Ids`).
 """
 import argparse
 import base64
@@ -78,6 +80,11 @@ SCREENSHOTS = {('Screen', 'captureDesktop'), ('Screen', 'captureArea'), ('Screen
 NOISE = {('Comment', 'Comment'), ('LogToFile', 'logToFile'), ('Delay', 'delay'), ('LegacyAutomation', 'getKeystrokesDelay'),
          ('MessageBox', 'messageBox'), ('Step', 'step')} | SCREENSHOTS
 SEPARATOR = re.compile(r'^[=\-\*\|#_~\s]*$')
+# An If disabled in Enterprise 11, which the Bot Migration keeps as a comment (`If $x$ Not Equal To (<>) "1" Then`,
+# `Variable : $x$ / Operator : != / Fix : 1 / Then :`), and the comment that closes it. `Then` is matched in its case:
+# an author's note writes "If the code is unknown then ..."
+CONDITION_COMMENT = re.compile(r'^If\b.*\bThen\b|\bThen\s*:$', re.S)
+ENDIF_COMMENT = re.compile(r'^EndIf$', re.I)
 # A literal holding text with a variable's shape (a template's own `$name$` placeholder): a `string` channel is never
 # substituted, so the text is not a read of that variable
 TOKEN_SHAPED = re.compile(r'\$[A-Za-z_@][^$\s]*\$')
@@ -109,11 +116,48 @@ MAIL_SENDS = ('sendMail', 'SendMailV2')
 DATA_COMMANDS = {('CsvTxt', 'OpenCSVTXT'): 'csv-file', ('TextFile', 'ReadFile'): 'text-file', ('TextFile', 'WriteFile'): 'text-file',
                  ('PDF', 'extractText'): 'pdf-file', ('Browser', 'downloadFile'): 'download', ('Json', 'StartSession'): 'json-file'}
 # Attributes by which the data catalog recognises a mail or document-store command of a package it has no rule for
-RECIPIENT_ATTRS = {'sendTo', 'toAddress', 'recipients', 'recipient', 'forwardTo'}
-MAILBOX_ATTRS = {'mailbox', 'messageId', 'delegatedMail', 'folderName'}
-REMOTE_STORE_ATTRS = {'documentLibraryName', 'sharepointName', 'sharepointSubsite', 'siteUrl', 'remotePath'}
-MAIL_DETAIL_ATTRS = {'sendCc', 'cc', 'subject', 'attachments', 'sendAs', 'downloadPath', 'pattern', 'localFile', 'relativePath',
-                     'filterByFrom', 'filterBySubject', 'filterByAttachments', 'messageStatus', 'mailShouldBeMarkedAsRead'}
+# - by the words of their names, matched case-insensitively: who a message goes to, the mailbox it is read from, the
+# remote store (a SharePoint site or library) a file goes to, and the details shown beside them. A bare `to` is no
+# recipient (a random delay's range ends at `to`), and a folder is a mailbox's only under its plain name (a folder
+# rename's `newFolderName` is not)
+RECIPIENT_ATTR = re.compile(r'(?i)recipient|^(send|forward|reply|mail)to$|^toaddress')
+MAILBOX_ATTR = re.compile(r'(?i)mailbox|^messageid$|^foldername$|mail$')
+REMOTE_STORE_ATTR = re.compile(r'(?i)sharepoint|library|^site|^remotepath$')
+MAIL_DETAIL_ATTR = re.compile(r'(?i)^(send)?cc$|^sendas$|^subject$|^attachments$|^filterby|status$|asread$|^(download|relative)path$|^pattern$|^localfile$')
+# A mail connection's account: each attribute naming a user name - the server login and the interactive sign-in's
+USER_NAME_ATTR = re.compile(r'(?i)username')
+
+
+def addressing_attrs(attrs, pattern):
+    """The attribute names of a command that match one of the patterns above, in name order."""
+    return sorted(k for k in attrs if pattern.search(k))
+
+
+def addresses(attrs):
+    """Whether a command names recipients, a mailbox or a remote store."""
+    return any(addressing_attrs(attrs, p) for p in (RECIPIENT_ATTR, MAILBOX_ATTR, REMOTE_STORE_ATTR))
+
+
+def addressing_shown(attrs):
+    """The attributes a command recognised by `addresses` shows: what it addresses and the details beside it."""
+    return sorted({k for p in (RECIPIENT_ATTR, MAILBOX_ATTR, REMOTE_STORE_ATTR, MAIL_DETAIL_ATTR) for k in addressing_attrs(attrs, p)})
+
+
+def typed_attr(attrs, kind):
+    """The name of a command's first attribute, in name order, whose value has the type `kind` (`FILE`: the script a
+    RunScript runs, the program a runApp starts; `CREDENTIAL`: the value a Credential assign stores); None when it has
+    none."""
+    return next((k for k in sorted(attrs) if (attrs[k] or {}).get('type') == kind), None)
+
+
+def user_name_attrs(attrs):
+    """The attribute names of a mail command that name a user name, in name order: the account it signs in with."""
+    return [k for k in sorted(attrs) if USER_NAME_ATTR.search(k)]
+
+
+def user_name(attrs):
+    """The value of a mail command's first user-name attribute that is set; None when none is."""
+    return next((attrs[k] for k in user_name_attrs(attrs) if attrs[k]), None)
 
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8', errors='replace')
@@ -122,6 +166,23 @@ if hasattr(sys.stdout, 'reconfigure'):
 def stable_id(key):
     """Six-digit id derived from a repository path or data-source identity; same input, same id."""
     return 100000 + zlib.crc32(key.encode('utf-8')) % 900000
+
+
+class Ids:
+    """The ids of one catalog, each named once: `stable_id` of a key, or - for a key whose id an earlier key took - of
+    the key with `#2`, `#3`, ... appended. Nine hundred thousand ids fold a few thousand keys onto one id now and then,
+    and a catalog read by id then shows one entry's line for another's. The same keys in the same order yield the same
+    ids."""
+    def __init__(self):
+        self.taken = set()
+
+    def __call__(self, key):
+        i, n = stable_id(key), 1
+        while i in self.taken:
+            n += 1
+            i = stable_id(f"{key}#{n}")
+        self.taken.add(i)
+        return i
 
 
 def at(bot, ln):
@@ -134,6 +195,12 @@ def repo_path(s):
     """`repository:///Automation%20Anywhere/Bots/My%20Tasks/X/Y` -> `My Tasks/X/Y`."""
     s = urllib.parse.unquote(s or '').replace('\\', '/')
     return REPO_PREFIX.sub('', s).strip('/')
+
+
+def taskbot_ref(v):
+    """The repository path a sub-bot value (TASKBOT) names, as the file writes it."""
+    f = (v or {}).get('taskbotFile') or {}
+    return f.get('string') or f.get('expression') or ''
 
 
 def capture_action(attrs):
@@ -182,6 +249,13 @@ def prose(s):
 def lit(s):
     """A text value in double quotes as written, `visible`."""
     return f'"{visible(s)}"'
+
+
+def sample(s, n=60):
+    """A value quoted as an example in `check`'s report: `lit`, cut to its first `n` characters when longer, and saying
+    so - a quoted value reads as whole, and a cut one taken for whole is a cut the reader blames on the rendering."""
+    s = str(s)
+    return lit(s[:n]) + (f" (first {n} of {len(s)} characters)" if len(s) > n else '')
 
 
 def json_text(o):
@@ -494,6 +568,45 @@ def rules_out(outer, inner):
     return False
 
 
+# Tests that hold unless the variable is a literal (`!=`) or contains it (`excludes`)
+NEGATIONS = {('stringVariable', 'NEQ'): '!=', ('stringVariable', 'NOTINCLUDE'): 'excludes', ('legacyConditionVariable', 'DoesNotEqualTo'): '!='}
+
+
+def negative_tests(n):
+    """[(variable key, '!=' or 'excludes', literal, case rule)]: the exclusions of a test whose two or more single tests
+    are all joined by OR (groups included), each comparing a variable with a literal. Case rule: True matched; the
+    legacy family states none, so it counts as ignored - what holds under that reading holds under both."""
+    tests = joined_tests(n, 'OR')
+    if not tests or len(tests) < 2:
+        return []
+    out = []
+    for t in tests:
+        sub = {x.get('name'): x.get('value') or {} for x in t.get('attributes', []) or []}
+        cname = (t.get('value') or {}).get('conditionalName')
+        kind = NEGATIONS.get((cname, (sub.get('operator') or {}).get('string')))
+        expr, value = (sub.get('variable') or {}).get('expression') or '', sub.get('value') or {}
+        if not kind or not expr or value.get('expression') not in (None, ''):
+            continue
+        m = re.fullmatch(r'\$([^$.{}\[\]]+)\$', expr)
+        out.append((var_key(m.group(1)) if m else expr, kind, value.get('string') or '', cname == 'stringVariable' and as_bool(sub.get('matchCase'))))
+    return out
+
+
+def never_both_fail(a, b):
+    """True when no value fails both exclusions, each (kind, literal, case rule): a value fails `!=` x only by being x,
+    and `excludes` y only by containing y - so `!=` two different literals, or `!=` x beside `excludes` y with y not
+    in x, always leave one test true. Two `excludes` both fail on a value holding both texts. A literal with a line
+    break is left out: a test that ignores line breaks reads the value otherwise than the other test."""
+    (k1, l1, c1), (k2, l2, c2) = a, b
+    if any(c in l1 + l2 for c in '\r\n') or k1 == k2 == 'excludes':
+        return False
+    fold = (lambda s: s) if c1 and c2 else str.lower
+    if k1 == k2:
+        return fold(l1) != fold(l2)
+    x, y = (l1, l2) if k1 == '!=' else (l2, l1)
+    return fold(y) not in fold(x)
+
+
 class Bot:
     def __init__(self, export, abs_path, rel_path):
         self.export = export
@@ -501,7 +614,7 @@ class Bot:
         self.path = rel_path
         self.name = os.path.basename(rel_path)
         self.folder = os.path.dirname(rel_path)
-        self.id = stable_id(rel_path)
+        self.id = None  # set by `Export`, once every bot's repository path is known
         with open(abs_path, encoding='utf-8-sig') as fh:
             self.doc = json.load(fh)
         self.vars = {v.get('name'): v for v in self.doc.get('variables', [])}
@@ -760,6 +873,43 @@ class Bot:
                             out.append((ln, text2, self.line_no[id(a)], text))
         return out
 
+    def always_true_tests(self):
+        """[(line, node)]: an enabled `if` / `elseIf` whose test holds for every value - two of its OR-joined tests
+        exclude one variable from values no one value takes at once (`never_both_fail`). Its body always runs, and the
+        arms after it never do."""
+        out = []
+        for ln, _, n, _ in self.lines:
+            if n.get('disabled') or n.get('commandName') not in ('if', 'elseIf'):
+                continue
+            tests = negative_tests(n)
+            if any(a[0] == b[0] and never_both_fail(a[1:], b[1:]) for a, b in itertools.combinations(tests, 2)):
+                out.append((ln, n))
+        return out
+
+    def comment_conditions(self):
+        """[(line, node, EndIf line or None, enabled lines)]: an If left as a comment (`CONDITION_COMMENT`) and the
+        `EndIf` comment that closes it - the next one among the nodes of its own level that a later condition comment
+        does not take first, as an If nests. The enabled lines are those between the two, or after the comment to the end
+        of its level when no `EndIf` closes it there: they run whatever the comment's test says."""
+        level = lambda n: id(self.anc[id(n)][-1]) if self.anc.get(id(n)) else None  # noqa: E731
+        opened, closed, starts = collections.defaultdict(list), {}, []
+        for ln, _, n, _ in self.lines:
+            if n.get('commandName') != 'Comment':
+                continue
+            t = (self._attr_string(n, 'comment') or '').strip()
+            if CONDITION_COMMENT.search(t):
+                opened[level(n)].append(ln)
+                starts.append((ln, n))
+            elif ENDIF_COMMENT.match(t) and opened[level(n)]:
+                closed[opened[level(n)].pop()] = ln
+        out = []
+        for ln, n in starts:
+            depth = self.lines[ln - 1][1]
+            end = closed.get(ln) or next((m for m, d, _, _ in self.lines[ln:] if d < depth), len(self.lines) + 1)
+            on = sum(1 for _, _, m, _ in self.lines[ln:end - 1] if not m.get('disabled') and m.get('commandName') != 'Comment')
+            out.append((ln, n, closed.get(ln), on))
+        return out
+
     def unassigned_reads(self):
         """The variables an enabled command reads that nothing gives a value: no default, not an input, and no
         enabled command stores into them under any spelling (`var_key`) - every read gets an empty value.
@@ -896,8 +1046,8 @@ class Bot:
 class Export:
     def __init__(self, root):
         self.given = root
-        self.bots_dir = self._find_bots(root)
-        self.root = os.path.dirname(self.bots_dir)
+        self.bots_dir, self.has_bots_folder = self._find_bots(root)
+        self.root = os.path.dirname(self.bots_dir) if self.has_bots_folder else self.bots_dir
         self.bots = []
         self.data_files = []  # every non-bot file outside the recorder's metadata folders: configuration, templates, scripts, assemblies
         for dp, dns, fns in os.walk(self.bots_dir):
@@ -909,7 +1059,18 @@ class Export:
                     self.bots.append(Bot(self, p, rel))
                 else:
                     self.data_files.append((rel, p))
+        # an export that starts below the repository's `Bots/My Tasks/<folders>/`: the folders above it come from the
+        # repository paths its bots name, so that calls resolve and a bot's id is that of its repository path however
+        # it was staged
+        self.prefix, self.prefix_evidence = self._repository_prefix()
+        for b in self.bots:
+            b.path = self.prefix + b.path
+            b.folder = os.path.dirname(b.path)
+        self.data_files = [(self.prefix + rel, p) for rel, p in self.data_files]
         self.bots.sort(key=lambda b: b.path)
+        ids = Ids()
+        for b in self.bots:
+            b.id = ids(b.path)
         self.by_path = {b.path: b for b in self.bots}
         self.by_path_ci = {b.path.lower(): b for b in self.bots}
         self.by_id = {b.id: b for b in self.bots}
@@ -942,7 +1103,8 @@ class Export:
                                                           'excluded': bool(f.get('excluded')), 'description': f.get('description') or '', 'author': f.get('author') or ''}
                     elif f.get('contentType') != 'image/png':
                         rel = repo_path(f.get('path'))
-                        if not os.path.isfile(os.path.join(self.bots_dir, *rel.split('/'))):
+                        below = rel[len(self.prefix):] if rel.lower().startswith(self.prefix.lower()) else rel
+                        if not os.path.isfile(os.path.join(self.bots_dir, *below.split('/'))):
                             other_missing.append(rel)
                 return {'path': p, 'files': len(files), 'contentTypes': dict(collections.Counter(f.get('contentType') for f in files)),
                         'packages': m.get('packages') or [], 'bots': deps, 'otherFilesMissing': sorted(other_missing),
@@ -968,14 +1130,17 @@ class Export:
         results = {var_key(nm) for nm, v in bot.vars.items() if v.get('output') and (not v.get('input') or var_key(nm) in bound)}
         return uses is not None and not any(var_key(nm) in results for nm in uses[0])
 
-    @staticmethod
-    def _find_bots(root):
+    @classmethod
+    def _find_bots(cls, root):
+        """(the folder the bots' paths start in, whether it is a `Bots/` folder). An export copied out of the
+        repository without its `Bots/` folder is still an export when the folder holds bot documents (source guide
+        § Detection): its root is then the given folder."""
         root = os.path.abspath(root)
         if os.path.basename(root).lower() == 'bots' and os.path.isdir(root):
-            return root
+            return root, True
         cand = os.path.join(root, 'Bots')
         if os.path.isdir(cand):
-            return cand
+            return cand, True
         hits = []
         for dp, dns, _ in os.walk(root):
             if dp[len(root):].count(os.sep) > 3:
@@ -985,8 +1150,50 @@ class Export:
                 if d.lower() == 'bots':
                     hits.append(os.path.join(dp, d))
         if len(hits) == 1:
-            return hits[0]
-        sys.exit(f"{root}: expected an Automation 360 export with one Bots/ folder, found {len(hits)}")
+            return hits[0], True
+        if not hits and cls._holds_bots(root):
+            return root, False
+        sys.exit(f"{root}: expected an Automation 360 export with one Bots/ folder, or a folder of bot documents, found {len(hits)} Bots/ folders")
+
+    @classmethod
+    def _holds_bots(cls, root):
+        for dp, dns, fns in os.walk(root):
+            dns[:] = [d for d in dns if not d.endswith('Metadata')]
+            if any(cls._is_bot(os.path.join(dp, f)) for f in fns):
+                return True
+        return False
+
+    def _repository_prefix(self):
+        """(the repository folders above the export's root, the evidence): '' when the repository paths the bots name -
+        their Run Task calls and the repository files they read - name the export's files as it holds them. An export
+        staged below `Bots/My Tasks/<folders>/`, or copied without `Bots/`, holds its files at a tail of those paths;
+        the folder that places the most of its files, and more of them than none does, is the export's (the source
+        visualizer places such a folder the same way). Paths it leaves unresolved point outside the export (a MetaBot,
+        another project)."""
+        held = {rel.lower() for rel in [b.path for b in self.bots] + [rel for rel, _ in self.data_files]}
+        refs = {repo_path(s) for b in self.bots for _, _, n, _ in b.lines for o in own_values(n)
+                for s in (o.get('string'), o.get('expression')) if isinstance(s, str) and s.lower().startswith('repository:')}
+        placed, spelled = collections.defaultdict(set), {}
+        for r in refs:
+            parts = r.split('/')
+            for i in range(len(parts)):
+                tail = '/'.join(parts[i:]).lower()
+                if tail in held:  # the longest tail that names a file of the export
+                    p = ''.join(s + '/' for s in parts[:i])
+                    placed[p.lower()].add(tail)
+                    spelled.setdefault(p.lower(), p)
+                    break
+        best = max(placed, key=lambda p: (len(placed[p]), p == ''), default='')
+        prefix = spelled[best] if best and len(placed[best]) > len(placed.get('', ())) else ''
+        found = 'no repository path its bots name ends in one of its files' if not prefix else (
+            f"the repository paths its bots name put it below {lit(prefix)} (they name {len(placed[best])} of its {len(held)} files there)")
+        if not self.has_bots_folder:
+            note = f"the export holds no Bots/ folder; {found}" + ('' if prefix else '; a bot\'s path is its file path below the export root')
+        elif prefix:
+            note = f"the export starts below the repository's Bots/ folder; {found}"
+        else:
+            note = None
+        return prefix, note
 
     @staticmethod
     def _is_bot(p):
@@ -1029,6 +1236,7 @@ class Export:
                 attrs = flat_attrs(n)
                 if n.get('commandName') == 'capture' and 'passwordtextAction' in attrs:
                     take((attrs.get('value') or {}).get('string'))
+                take((attrs.get('valueCV') or {}).get('string'))  # a credential field given a literal in place of a vault entry
                 for name, v in attrs.items():
                     if SENSITIVE.search(name or '') and not ENUM_ATTR.search(name or '') and v.get('type') != 'CREDENTIAL':
                         take(v.get('string'))
@@ -1061,7 +1269,7 @@ class Export:
                 continue
             attrs = flat_attrs(n)
             tb = attrs.get('taskbot') or {}
-            ref = (tb.get('taskbotFile') or {}).get('string') or (tb.get('taskbotFile') or {}).get('expression') or ''
+            ref = taskbot_ref(tb)
             callee = self.resolve(ref)
             # a call's results: `taskbotOutput`, and the node's own `returnTo` - a map of callee output -> caller
             # variable, or one dictionary variable that receives every output (source guide § Value syntax, outputs)
@@ -1169,7 +1377,7 @@ class Export:
     def fmt_taskbot(self, v, bot, compact=False):
         """compact: bindings that pass the caller's same-named variable through (`X="$X$"`) are folded to a count - the
         real parameters (a literal, a differently named variable) stay visible (source guide, Call Graph Rules 5)."""
-        ref = (v.get('taskbotFile') or {}).get('string') or (v.get('taskbotFile') or {}).get('expression') or ''
+        ref = taskbot_ref(v)
         callee = self.resolve(ref)
         head = f"`{callee.name}` ({callee.id})" if callee else f"UNRESOLVED `{repo_path(ref) or '?'}`"
 
@@ -1420,7 +1628,7 @@ class Export:
         if compact and cmd == 'messageBox':
             return f"{off}MessageBox.messageBox {self.V(attrs.get('content'), bot, 'content')}{rest_of({'content'})}"
         if compact and cmd == 'runTask' and (attrs.get('taskbot') or {}).get('type') == 'TASKBOT':
-            callee = self.resolve(((attrs['taskbot'].get('taskbotFile') or {}).get('string') or (attrs['taskbot'].get('taskbotFile') or {}).get('expression') or ''))
+            callee = self.resolve(taskbot_ref(attrs['taskbot']))
             if callee and callee.id in self.loggers:
                 msg = next((self.V(d.get('value'), bot, d.get('key')) for d in (attrs['taskbot'].get('taskbotInput') or {}).get('dictionary', [])
                             if re.search(r'message|msg|text', d.get('key') or '', re.I)), '')
@@ -1681,6 +1889,8 @@ def profile(x: Export):
     all_nodes = [(b, ln, n) for b in x.bots for ln, _, n, _ in b.lines]
     enabled = [(b, ln, n) for b, ln, n in all_nodes if not n.get('disabled')]
     pr(f"## EXPORT {x.root}")
+    if x.prefix_evidence:  # the bots' repository paths, and the ids derived from them, are inferred
+        pr(f"repository paths inferred: {x.prefix_evidence}")
     pr(f"bots={len(x.bots)} lines={len(all_nodes)} disabled={len(all_nodes) - len(enabled)} data files={len(x.data_files)} "
        f"metadata folders={sum(1 for b in x.bots if os.path.isdir(b.metadata_dir))}")
     migrated = [f"{b.name} ({b.id})" for b in x.bots if b.doc.get('migrationJournalReviewIds')]
@@ -1836,7 +2046,7 @@ def profile(x: Export):
     for b, ln, n in enabled + [(b, ln, n) for b, ln, n in all_nodes if n.get('disabled') and n.get('commandName') in ('openbrowser', 'runApp', 'RunScript')]:
         if n.get('commandName') in ('openbrowser', 'runApp', 'RunScript'):
             attrs = flat_attrs(n)
-            script = channel(attrs.get('scriptPath') or attrs.get('filePath'))
+            script = channel(attrs.get(typed_attr(attrs, 'FILE') or 'filePath'))
             shipped = x.shipped(script) if n.get('commandName') == 'RunScript' or is_script_launch(attrs) else None
             tag = (f" [script in the export: {shipped}]" if shipped
                    else ' [script - not in the export]' if n.get('commandName') == 'runApp' and is_script_launch(attrs) else '')
@@ -1944,6 +2154,27 @@ def profile(x: Export):
     for b in x.bots:
         for ln, test, outer_ln, outer in b.ruled_out_tests():
             pr(f"  {b.name} ({b.id}): {ln} {test} - ruled out by {outer_ln} {outer}")
+            found = True
+    if not found:
+        pr("  none")
+    pr("\n## TESTS THAT ALWAYS HOLD (an if or elseIf whose tests, joined by OR, include two that no one value fails "
+       "together: the variable is not one literal or not another, or is not one literal or does not contain a text that "
+       "literal lacks - the body always runs, and the arms after it never do)")
+    found = False
+    for b in x.bots:
+        for ln, n in b.always_true_tests():
+            pr(f"  {b.name} ({b.id}): {ln} {x.render(n, b, n.get('commandName') == 'elseIf')}")
+            found = True
+    if not found:
+        pr("  none")
+    pr("\n## CONDITIONS LEFT AS COMMENTS (an If disabled in Enterprise 11, which the Bot Migration kept as a comment so that "
+       "the bot returns what it returned there, and the EndIf comment that closes it at its level: the enabled lines "
+       "between ran whatever the comment's test says, there as now)")
+    found = False
+    for b in x.bots:
+        for ln, n, end, on in b.comment_conditions():
+            span = f"EndIf at {end}; {on or 'no'} enabled line(s) between" if end else f"no EndIf comment at its level; {on or 'no'} enabled line(s) after it there"
+            pr(f"  {b.name} ({b.id}): {ln} {x.render(n, b)} - {span}")
             found = True
     if not found:
         pr("  none")
@@ -2321,6 +2552,7 @@ def data(x: Export):
     # counterpart a step table's Data sets cell cites, by name and id.
     src = collections.OrderedDict()
     first = {}  # key -> the details of the use that created the entry
+    ids = Ids()
 
     def add(kind, text, bot, ln, **extra):
         """One use of a data source. Uses of one source share its identity (kind and the text that identifies it: a
@@ -2332,7 +2564,7 @@ def data(x: Export):
         u = at(bot, ln) if isinstance(bot, Bot) else f"{bot}:{ln}"  # bots named alike are told apart by id
         if key not in src:
             name = citable(text)
-            src[key] = {'id': stable_id(key), 'name': name, 'kind': kind, **({'text': text} if name != text else {}), 'usedBy': [], **extra}
+            src[key] = {'id': ids(key), 'name': name, 'kind': kind, **({'text': text} if name != text else {}), 'usedBy': [], **extra}
             first[key] = extra
         elif extra != first[key]:
             src[key].setdefault('perUse', {})[u] = extra
@@ -2392,7 +2624,7 @@ def data(x: Export):
                 # and lines, so the bot is named with its id; its SQL, long, over several lines and repeated across
                 # bots, is its `query`
                 key = f"query|{b.path}:{ln}"
-                src[key] = {'id': stable_id(key), 'name': citable(f"{query_label(q, tables)} at {b.name} ({b.id}):{ln}"), 'kind': 'query', 'query': q,
+                src[key] = {'id': ids(key), 'name': citable(f"{query_label(q, tables)} at {b.name} ({b.id}):{ln}"), 'kind': 'query', 'query': q,
                             'session': sess, 'connection': sess_url.get(sess), 'tables': tables, 'usedBy': [at(b, ln)],
                             'export': as_bool(attrs.get('doExport')), 'exportTo': r('filePath') if attrs.get('filePath') else None,
                             'toTable': (n.get('returnTo') or {}).get('variableName')}
@@ -2422,10 +2654,10 @@ def data(x: Export):
                     **({'saveTo': r('filePath')} if cmd == 'downloadFile' and attrs.get('filePath') else {}),
                     **({'textTo': r('outputFile')} if cmd == 'extractText' and attrs.get('outputFile') else {}))
             elif pk == 'Credential' and cmd in ('assign', 'assignToCV'):
-                cv = 'credentialVariable' if attrs.get('credentialVariable') else 'stringVar'
+                cv = (typed_attr(attrs, 'CREDENTIAL') if cmd == 'assign' else None) or 'stringVar'
                 add('credential', x.V(attrs.get(cv), b, cv), b, ln, command=f"{pk}.{cmd}", toVariable=(n.get('returnTo') or {}).get('variableName'))
             elif pk == 'Email' and cmd in MAIL_SENDS:
-                acct = attrs.get('ewsUsernameInteractive') or attrs.get('username') or attrs.get('fromAddress')
+                acct = user_name(attrs) or attrs.get('fromAddress')
                 files = next((k for k in ('attachmentsFilePath', 'fileList') if attrs.get(k)), None)
                 add('mailbox-send', f"{channel(attrs.get('serverType'))} from {x.V(acct, b) if acct else '?'}", b, ln,
                     to=r('toAddress') if attrs.get('toAddress') else None, cc=r('cc') if attrs.get('cc') else None,
@@ -2437,14 +2669,14 @@ def data(x: Export):
             elif pk == 'XML' and cmd == 'getSingleNodeV2':
                 add('xml-node', r('xPath'), b, ln)
             elif cmd == 'RunScript':
-                add('script', r('scriptPath'), b, ln)
+                add('script', r(typed_attr(attrs, 'FILE') or ''), b, ln)
             elif cmd == 'saveAttachment':
                 add('folder', r('folderPath'), b, ln, role='attachment download')
             elif cmd == 'moveEmail':
                 add('mailbox-folder', f"{r('sourceFolder')} -> {r('destinationfolderPath')}", b, ln, filter={'readStatus': channel(attrs.get('readStatus')), 'subject': r('subject'), 'from': r('from')})
             elif cmd == 'emailConnect':
                 add('mailbox', f"{channel(attrs.get('serverType'))} {channel(attrs.get('protocol')) or channel(attrs.get('exchangeService')) or ''} {r('serverHost') if attrs.get('serverHost') else ''}".strip(),
-                    b, ln, account=x.V(attrs.get('ewsUsernameInteractive') or attrs.get('username'), b), auth=channel(attrs.get('authType')), session=r('session'))
+                    b, ln, account=x.V(user_name(attrs), b), auth=channel(attrs.get('authType')), session=r('session'))
             elif cmd == 'logToFile':
                 add('log-file', r('filePath'), b, ln)
             elif (pk, cmd) in SCREENSHOTS:
@@ -2453,14 +2685,15 @@ def data(x: Export):
                 for k in ('folderPath', 'sourceFilePath', 'destinationPath', 'filePath'):
                     if attrs.get(k):
                         add('file-operation', f"{cmd} {k}={r(k)}", b, ln)
-            elif set(attrs) & (RECIPIENT_ATTRS | MAILBOX_ATTRS | REMOTE_STORE_ATTRS):
+            elif addresses(attrs):
                 # a command of a package this script has no rule for (a house mail or document-store package) that
                 # names recipients, a mailbox or a remote store: recognised by what its attributes address
-                shown = {k: r(k) for k in sorted(set(attrs) & (RECIPIENT_ATTRS | MAILBOX_ATTRS | REMOTE_STORE_ATTRS | MAIL_DETAIL_ATTRS))}
-                for kind, keys in (('mailbox-send', RECIPIENT_ATTRS), ('mailbox', MAILBOX_ATTRS), ('remote-store', REMOTE_STORE_ATTRS)):
-                    if set(attrs) & keys:
+                shown = {k: r(k) for k in addressing_shown(attrs)}
+                for kind, pattern in (('mailbox-send', RECIPIENT_ATTR), ('mailbox', MAILBOX_ATTR), ('remote-store', REMOTE_STORE_ATTR)):
+                    keys = addressing_attrs(attrs, pattern)
+                    if keys:
                         break
-                where = ' '.join(f"{k}={shown[k] or '(default)'}" for k in sorted(set(attrs) & keys))
+                where = ' '.join(f"{k}={shown[k] or '(default)'}" for k in keys)
                 add(kind, f"{pk}.{cmd} {where}", b, ln, command=f"{pk}.{cmd}", attributes=shown)
             for a in n.get('attributes', []):
                 v = a.get('value') or {}
@@ -2705,15 +2938,19 @@ def data_recorded(pk, cmd, attrs):
     fixed = {('Database', 'sqlQuery'): ('query',), ('Database', 'insertUpdateDelete'): ('query',), ('Database', 'exportToDataTable'): ('query',),
              ('Database', 'store'): ('query',), ('Database', 'connect'): ('connectionURL',), ('DLL', 'Open'): ('file',),
              ('Excel_MS', 'OpenSpreadsheet'): ('filePath', 'sheetName'), ('Excel_MS', 'CreateSpreadsheet'): ('filePath', 'sheetName'),
-             ('XML', 'startSession'): ('filePath',), ('XML', 'getSingleNodeV2'): ('xPath',), ('LegacyAutomation', 'RunScript'): ('scriptPath',),
+             ('XML', 'startSession'): ('filePath',), ('XML', 'getSingleNodeV2'): ('xPath',),
              ('Email', 'saveAttachment'): ('folderPath',), ('Email', 'moveEmail'): ('sourceFolder', 'destinationfolderPath', 'subject', 'from'),
-             ('Email', 'emailConnect'): ('serverHost', 'ewsUsernameInteractive', 'username'),
-             ('LogToFile', 'logToFile'): ('filePath',), ('Credential', 'assign'): ('credentialVariable',), ('Credential', 'assignToCV'): ('stringVar',),
+             ('LogToFile', 'logToFile'): ('filePath',), ('Credential', 'assignToCV'): ('stringVar',),
              **{shot: ('filePath',) for shot in SCREENSHOTS}}
     if (pk, cmd) in fixed:
         return fixed[(pk, cmd)]
     if pk == 'Rest' and cmd.startswith('rest'):
         return ('uri',)
+    if (pk, cmd) == ('Email', 'emailConnect'):
+        return ('serverHost', *user_name_attrs(attrs))
+    typed = {('LegacyAutomation', 'RunScript'): 'FILE', ('Credential', 'assign'): 'CREDENTIAL'}.get((pk, cmd))
+    if typed:
+        return tuple(k for k in sorted(attrs) if (attrs[k] or {}).get('type') == typed)
     if (pk, cmd) in DATA_COMMANDS:
         return ('filePath', 'outputFile', 'url')
     if pk == 'Email' and cmd in MAIL_SENDS:
@@ -2722,8 +2959,8 @@ def data_recorded(pk, cmd, attrs):
         return ('filePath', 'parameters')
     if pk in ('File', 'Folder') and cmd in ('createFolder', 'copyFiles', 'deleteFiles', 'renameFiles', 'createFile'):
         return ('folderPath', 'sourceFilePath', 'destinationPath', 'filePath')
-    if set(attrs) & (RECIPIENT_ATTRS | MAILBOX_ATTRS | REMOTE_STORE_ATTRS):
-        return tuple(sorted(set(attrs) & (RECIPIENT_ATTRS | MAILBOX_ATTRS | REMOTE_STORE_ATTRS | MAIL_DETAIL_ATTRS)))
+    if addresses(attrs):
+        return tuple(addressing_shown(attrs))
     return ()
 
 
@@ -2790,17 +3027,19 @@ def check(x: Export):
       - its `data` entries: every binding of a sub-bot call in the bot inventory, and the recorded attributes of a
         data-bearing command in the data source that names the node, in the JSON and in its `.md` line.
     Every data source's name is citable in a step table (no `|`, backtick or invisible character) and names no other
-    source of its kind. The JSON catalogs are read back decoded: JSON's own escapes never reach the test, a renderer's
-    own do. The bot inventory's call list of each bot must equal the Run Task nodes of that bot's own tree (bots named
+    source of its kind, and no two data sources and no two bots share an id. The JSON catalogs are read back decoded:
+    JSON's own escapes never reach the test, a renderer's own do. The bot inventory's call list of each bot must equal the Run Task nodes of that bot's own tree (bots named
     alike must not share edges). A miss is a rendering defect: a reading of that value taken from the rendering is suspect. Returns
     the report text and the miss count."""
     misses = collections.defaultdict(list)
     total = collections.Counter()
+    # flags a rendering states as a tag when set and leaves out when not
+    flag_tags = {'isIgnoreCarriage': '[ignoreCarriage]', 'runFunctionInBackground': '[background]'}
 
     def need(surface, key, s, text, where, leaf=''):
         total[surface] += 1
         if not _present(x, s, text, leaf, surface in JSON_SURFACES):  # the example masked like any rendering: a report is read and pasted too
-            misses[(surface,) + key].append(f"{where} = {lit(x.safe(leaf, x.safe('', s), literal=True)[:60])}")
+            misses[(surface,) + key].append(f"{where} = {sample(x.safe(leaf, x.safe('', s), literal=True))}")
 
     def node_leaves(n, tags=True, skip=None, outputs=False):
         """(path, leaf name, value) of the node's attributes - and, with `outputs`, of its `returnTo` and `returns`
@@ -2817,7 +3056,7 @@ def check(x: Export):
             # entry list and the channel selector of a DLL parameter (its formatter renders the fields)
             if leaf == 'taskbotFile' or path.endswith('[].key') or leaf == 'numberValueSelect' or (skip and skip(path, s)):
                 continue
-            if tags and leaf in ('isIgnoreCarriage', 'runFunctionInBackground') and s == 'false':
+            if tags and leaf in flag_tags and s == 'false':
                 continue  # flags rendered only when set
             if tags and leaf == 'enabled' and '[]' in path:
                 continue  # an entry's switch: a disabled header / form field is rendered with `[off]`
@@ -2831,7 +3070,7 @@ def check(x: Export):
                 if (' [matchCase]' if s == 'true' else ' [ignoreCase]') not in text:
                     misses[(surface,) + cmdkey].append(f"{where} = {lit(s)}")
                 continue
-            if leaf == 'isIgnoreCarriage' and '[ignoreCarriage]' in text:
+            if leaf in flag_tags and flag_tags[leaf] in text:
                 total[surface] += 1
                 continue
             need(surface, cmdkey, s, text, where, leaf)
@@ -2872,6 +3111,15 @@ def check(x: Export):
 
     cat ={e['botId']: e for e in targets(x)[0]}
     pd, sources, md = data(x)
+    # an id is what a citation resolves: one shared by two bots or two sources resolves to either
+    for label, entries in (('bot inventory', pd), ('source id', sources)):
+        by_id = collections.defaultdict(list)
+        for e in entries:
+            by_id[e['id']].append(e['name'])
+        total['data'] += len(entries)
+        for i, names in by_id.items():
+            if len(names) > 1:
+                misses[('data', label, 'id shared')].append(f"({i}) {py_text(names)}")
     pd = {p['id']: p for p in pd}
     md_line = {int(m.group(1)): line for line in md.splitlines() if (m := re.match(r'- \((\d+)\) ', line))}
     by_use, by_use_md = collections.defaultdict(list), collections.defaultdict(list)  # a node's sources: JSON entries, .md lines
@@ -2916,7 +3164,7 @@ def check(x: Export):
             logger_call = False
             if n.get('commandName') == 'runTask':
                 tb = (flat_attrs(n).get('taskbot') or {})
-                callee = x.resolve((tb.get('taskbotFile') or {}).get('string') or (tb.get('taskbotFile') or {}).get('expression') or '')
+                callee = x.resolve(taskbot_ref(tb))
                 logger_call = bool(callee and callee.id in x.loggers)
                 callee_stores = {var_key(nm) for nm in ((callee._var_uses() or ({}, {}))[0] if callee else {})}
                 bound_back = {var_key(d.get('key') or '') for d in ((tb.get('taskbotOutput') or {}).get('dictionary') or []) + (ret.get('dictionary') or [])}
@@ -2972,7 +3220,7 @@ def check(x: Export):
         for key, it in rendered.items():  # what is tested is what is written: an item re-escaped on the way out is a miss
             total['cards'] += 1
             if it not in card:
-                misses[('cards', 'printed as rendered')].append(f"`{b.name}` ({b.id}) {key}: {lit(it[:60])}")
+                misses[('cards', 'printed as rendered')].append(f"`{b.name}` ({b.id}) {key}: {sample(it)}")
         windows = next((t for t in lines if t.startswith('  windows: ')), '')
         for v in b.doc.get('variables', []):
             w = ((v.get('defaultValue') or {}).get('window') or {}) if v.get('type') == 'WINDOW' else {}
@@ -3095,10 +3343,10 @@ def check(x: Export):
         total['data'] += 2
         named[(s['kind'], s['name'])].append(s['id'])
         if not s['name'] or any(c in '|`' or (c != ' ' and unicodedata.category(c)[0] in 'CZ') for c in s['name']):
-            misses[('data', 'source name', 'not citable')].append(f"({s['id']}) {lit(s['name'][:60])}")
+            misses[('data', 'source name', 'not citable')].append(f"({s['id']}) {sample(s['name'])}")
     for (kind, nm), ids in named.items():
         if len(ids) > 1:
-            misses[('data', 'source name', 'shared by sources of one kind')].append(f"{kind} {lit(nm[:60])} {py_text(ids)}")
+            misses[('data', 'source name', 'shared by sources of one kind')].append(f"{kind} {sample(nm)} {py_text(ids)}")
     # Schema coverage: every key path holding a value is documented in schema.md; a path documented as ignored while it
     # holds a default carries nothing else
     rows = schema_rows()
@@ -3113,9 +3361,9 @@ def check(x: Export):
                 total['schema'] += 1
                 status, allowed = schema_status(rows, path)
                 if status is None:
-                    misses[('schema', 'undocumented key path', path)].append(f"{where} = {lit(str(v)[:60])}")
+                    misses[('schema', 'undocumented key path', path)].append(f"{where} = {sample(v)}")
                 elif allowed is not None and str(v).lower() not in allowed:
-                    misses[('schema', 'value outside its documented default', path)].append(f"{where} = {lit(str(v)[:60])}")
+                    misses[('schema', 'value outside its documented default', path)].append(f"{where} = {sample(v)}")
     # Graph consistency: the calls the bot inventory lists for a bot are exactly the Run Task nodes in that bot's own
     # tree - bots named alike in different folders must not share edges
     own = {b.id: sum(1 for _, _, n, _ in b.lines if n.get('packageName') == 'TaskBot' and n.get('commandName') == 'runTask') for b in x.bots}

@@ -53,11 +53,11 @@ Paths are typed: a bot document is `DOC`, a node `NODE` (commands, their `childr
 | `VALUE.record.schema[].type`, `VALUE.record.schema[].subtype` | a record literal's field types | ignored — every value carries its own type |
 | `VALUE.region.capture.screenshotMetadataPath`, `VALUE.region.capture.thumbnailMetadataPath` | the recorder's pictures of a captured screen area under `<Bot>Metadata/` | ignored — design-time evidence, never read for logic |
 | `VALUE.region.capture.screenshotRectangle.*`, `VALUE.region.capture.thumbnailRectangle.*` | where those pictures were cropped | ignored — presentation |
-| `VALUE.region.capture.securelyRecorded` | the area's picture was taken of a secure field | ignored while `false` |
+| `VALUE.region.capture.securelyRecorded` | the area was recorded in secure recording mode: the bot shows no image of the target after capture (vendor documentation) | ignored while `false` |
 | `VALUE.coordinate` | a screen point inside the command's window (a mouse click at a point, no captured control): `x` and `y` are values | structure — `point(<x>,<y>)`, target catalog window operation |
 | `VALUE.coordinate.capture.screenshotMetadataPath`, `VALUE.coordinate.capture.thumbnailMetadataPath` | the recorder's pictures of the point under `<Bot>Metadata/` | ignored — design-time evidence, never read for logic |
 | `VALUE.coordinate.capture.screenshotPoint.*`, `VALUE.coordinate.capture.screenshotX`, `VALUE.coordinate.capture.screenshotY`, `VALUE.coordinate.capture.screenshotWidth`, `VALUE.coordinate.capture.screenshotHeight` | where the point sits in the recorder's pictures | ignored — presentation |
-| `VALUE.coordinate.capture.securelyRecorded` | the point's picture was taken of a secure field | ignored while `false` |
+| `VALUE.coordinate.capture.securelyRecorded` | the point was recorded in secure recording mode: the bot shows no image of the target after capture (vendor documentation); the export carries no picture of the point, its `x` and `y` are kept | ignored — the click is the same either way |
 | `VALUE.variableMapFilter[]` | the variable types a `String.evaluate` (Evaluate variable) looks the named variable up among — string variables only (vendor documentation) | rendered — the value's fields in the dump line |
 | `DICTENTRY.key` | a dictionary key: a sub-bot binding's variable, a map's key | rendered |
 | `VALUE.uiObject.technologyType`, `VALUE.uiObject.controlType` | the capture's technology and control type | rendered — target catalog, dump |
@@ -66,7 +66,7 @@ Paths are typed: a bot document is `DOC`, a node `NODE` (commands, their `childr
 | `VALUE.uiObject.blob` | the recorder's captured object tree (base64 JSON) | rendered — decoded into the target catalog `object` (name, role, class, id, path, bounds, every property the recorder read) |
 | `VALUE.uiObject.capture.screenshotMetadataPath`, `VALUE.uiObject.capture.thumbnailMetadataPath` | the capture's screenshots under `<Bot>Metadata/` | rendered — target catalog `screenshots` |
 | `VALUE.uiObject.capture.screenshotRectangle.*`, `VALUE.uiObject.capture.thumbnailRectangle.*` | where the screenshots were cropped | ignored — presentation |
-| `VALUE.uiObject.capture.securelyRecorded` | the capture's screenshot was taken of a secure field | ignored while `false` |
+| `VALUE.uiObject.capture.securelyRecorded` | the control was recorded in secure recording mode: the bot shows no image of the target after capture (vendor documentation) | ignored while `false` |
 | `CRITERION.enabled` | the property was used for matching | rendered — the catalog lists enabled criteria only |
 | `CRITERION.securelyRecordedRemoveDisabled` | a recorder flag beside a criterion's secure-recording state; its meaning is not documented | ignored while `false` — true is undocumented |
 | `VARIABLE.name`, `VARIABLE.type`, `VARIABLE.subtype` | the variable | rendered — VARIABLES legend |

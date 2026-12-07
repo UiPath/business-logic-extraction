@@ -4,7 +4,7 @@ The [blue-prism/](../) library provides guidance and analysis tools to help capa
 
 ## Public source repositories
 
-The following 57 public GitHub repositories provided reference material used to develop that library. Each entry links to the source repository and records its listed license (MIT or Apache-2.0).
+The following 58 public GitHub repositories provided reference material used to develop that library. Each entry links to the source repository and records its listed license (MIT or Apache-2.0).
 
 | # | Repository | Licence |
 |---|---|---|
@@ -65,3 +65,4 @@ The following 57 public GitHub repositories provided reference material used to 
 | 55 | [TakumaGotoCreater/credentials-process-example](https://github.com/TakumaGotoCreater/credentials-process-example) | MIT |
 | 56 | [tanush122003/Sales-Order-Validation](https://github.com/tanush122003/Sales-Order-Validation) | MIT |
 | 57 | [xiaolicheng/blue-prism-utility](https://github.com/xiaolicheng/blue-prism-utility) | MIT |
+| 58 | [blue-prism/ApplicationModellerConversion](https://github.com/blue-prism/ApplicationModellerConversion) | MIT |

@@ -60,7 +60,6 @@ INTERNAL = {
     'BluePrism.AutomateAppCore.clsEnvironmentLockingBusinessObject': 'Environment Locking',
     'Blueprism.Automate.clsCalendarsBusinessObject': 'Calendars',
     'Blueprism.Automate.clsEncryptionBusinessObject': 'Encryption',
-    'Blueprism.Automate.clsDataGatewaysBusinessObject': 'Data Gateways',
     'Blueprism.Automate.clsDocumentProcessingActions': 'Document Processing',
 }
 FLOW_TYPES = {'Start', 'End', 'Action', 'Decision', 'Calculation', 'MultipleCalculation', 'ChoiceStart', 'ChoiceEnd',
@@ -76,10 +75,11 @@ BEARER_LITERAL = re.compile(r'(?i)\b(bearer|basic)\s+(?![\["])([A-Za-z0-9._~+/=\
 # element type prefix -> technology (the spy mode Blue Prism used); the source guide § UI Target Locators explains each
 TECH_PREFIX = (('SAP', 'sapgui'), ('Web', 'web'), ('UIA', 'uia'), ('AA', 'aa'), ('HTML', 'html-ie'), ('Java', 'java'),
                ('Terminal', 'terminal'), ('Mainframe', 'terminal'), ('DD', 'dde'), ('Region', 'region'), ('Citrix', 'citrix'))
-WIN32_TYPES = {'Window', 'Edit', 'Button', 'Label', 'CheckBox', 'RadioButton', 'ComboBox', 'ListBox', 'ListView', 'TreeView',
-               'TabControl', 'Tab', 'StatusBar', 'ToolBar', 'Toolbar', 'Menu', 'MenuItem', 'ScrollBar', 'TrackBar', 'UpDown',
-               'DateTimePicker', 'MonthCalView', 'Hyperlink', 'Grid', 'Splitter', 'Element', 'ChildWindow', 'ContainerWindow',
-               'NetLinkLabel', 'NetPictureBox', 'NetDataGridView', 'NetListView'}
+# Win32 element types: the Internal IDs the vendor's element-type list (Object Studio, Help > View AMI Documentation) gives
+# the Windows, VB6, ActiveX and .NET controls spied in Win32 mode; a .NET control's ID may also start with `Net`
+WIN32_TYPES = {'Window', 'Edit', 'Password', 'Button', 'Label', 'CheckBox', 'RadioButton', 'ComboBox', 'ListBox', 'ListView', 'ListViewAx',
+               'Treeview', 'TreeviewAx', 'TabControl', 'Toolbar', 'StatusBarAx', 'ScrollBar', 'TrackBar', 'UpDown', 'DateTimePicker',
+               'DTPicker', 'MonthCalPicker', 'DataGrid', 'DataGridView', 'MSFlexGrid', 'ApexGrid'}
 POSITIONAL_ATTRS = {'X', 'Y', 'Width', 'Height', 'ScreenBounds', 'Ordinal', 'ChildCount', 'AncestorCount', 'Style', 'wX', 'wY', 'wWidth',
                     'wHeight', 'wClientX', 'wClientY', 'wClientWidth', 'wClientHeight', 'wOffsetX', 'wOffsetY', 'wOffsetWidth', 'wOffsetHeight',
                     'wScrollX', 'wScrollY', 'wScrollWidth', 'wScrollHeight', 'aX', 'aY', 'aWidth', 'aHeight', 'uX', 'uY', 'uWidth', 'uHeight',
@@ -107,6 +107,15 @@ def stable_id(key):
 
 
 INTERNAL_BY_CLASS = {k.rsplit('.', 1)[-1].lower(): v for k, v in INTERNAL.items()}
+# the product names an internal object's class `cls<Family>BusinessObject` or `cls<Family>Actions`
+INTERNAL_CLASS = re.compile(r'cls([A-Z][A-Za-z]*?)(?:BusinessObject|Actions)$')
+
+
+def internal_class_family(cls):
+    """The readable family of an internal object's class: the listed name, else the family its class name spells
+    (`clsWorkQueuesActions` -> `Work Queues`); None for a class not named as the product names its own."""
+    m = INTERNAL_CLASS.match(cls)
+    return INTERNAL_BY_CLASS.get(cls.lower()) or (re.sub(r'(?<=[a-z])(?=[A-Z])', ' ', m.group(1)) if m else None)
 
 
 def internal_family(obj):
@@ -115,7 +124,9 @@ def internal_family(obj):
     and `BluePrism.` and also writes the class name alone (`clsCalendarsBusinessObject`), so a name is matched by its
     class, case-insensitively."""
     o = obj or ''
-    return INTERNAL_BY_CLASS.get(o.rsplit('.', 1)[-1].lower()) or ('internal' if re.match(r'(?i)blue ?prism\.', o) else None)
+    cls = o.rsplit('.', 1)[-1]
+    inside = re.match(r'(?i)blue ?prism\.', o)
+    return INTERNAL_BY_CLASS.get(cls.lower()) or (internal_class_family(cls) if inside or '.' not in o else None) or ('internal' if inside else None)
 
 
 def sensitive_item(datatype, name):
@@ -237,10 +248,11 @@ def web_api_service(el):
 
 def calendar(el):
     """A calendar item's working-day rules, one entry per schedule calendar: its attributes as written (the working
-    week, the public holiday group), the group's public holidays it overrides by id, and its other holidays."""
+    week, the public holiday group), and each list it holds (the group's public holidays it overrides, its other
+    holidays) under the list's own tag, an entry as its one attribute's value, or its attributes when it has several."""
     return [{'attrs': {k: v for k, v in sc.attrib.items() if k not in ('id', 'name')},
-             'publicHolidayOverrides': [ph.get('id') for ph in sc.findall('public-holiday-overrides/public-holiday')],
-             'otherHolidays': [d.get('value') for d in sc.findall('other-holidays/other-date')]} for sc in el.findall('schedule-calendar')]
+             'lists': {ls.tag: [next(iter(e.attrib.values())) if len(e.attrib) == 1 else dict(e.attrib) for e in ls] for ls in sc}}
+            for sc in el.findall('schedule-calendar')]
 
 
 class Element:
@@ -1903,13 +1915,14 @@ def profile(x: Export):
         pr(f"  release credential `{cd['name']}`" + (f" {written(cd['attrs'], py=True)}" if cd['attrs'] else '') + (f" {x.safe(written(extra))}" if extra else '')
            + f" | access={written(member_names(x, cd.get('members', [])), py=True)}")
     if x.items.get('calendar'):
-        pr("\n## CALENDARS (name (id) | working week and public holiday group | public holidays overridden, by id | other holidays | read by) - "
-           "the Calendars internal object reads a calendar by its name; a read by stages that do not run is marked as under CALL GRAPH")
+        pr("\n## CALENDARS (name (id) | working week and public holiday group | each list it holds as tag=entries: the public holidays it "
+           "overrides, by id, and its other holidays | read by) - the Calendars internal object reads a calendar by its name; a read by stages "
+           "that do not run is marked as under CALL GRAPH")
         for c in x.items['calendar']:
             readers = sorted({f"{p.name} ({act}){REACH_MARK[st]}" for p in x.procs for st in REACH_ORDER for act, n in calendar_refs(x, p, st) if n == c['name']})
             for sc in c['calendar']:
-                pr(f"  `{c['name']}` ({c['id']}) | {written(sc['attrs'], py=True)} | overrides={written(sc['publicHolidayOverrides'], py=True)} "
-                   f"| other-holidays={written(sc['otherHolidays'], py=True)} | read by {written(readers, py=True)}")
+                pr(f"  `{c['name']}` ({c['id']}) | {written(sc['attrs'], py=True)} | "
+                   + ''.join(f"{tag}={written(v, py=True)} | " for tag, v in sc['lists'].items()) + f"read by {written(readers, py=True)}")
     for kind in sorted(x.items):
         if kind in ('work-queue', 'environment-variable', 'credential', 'calendar', 'webapiservice'):
             continue
@@ -3056,7 +3069,8 @@ def raw_stock_narratives(procs):
         for st in p.inner.findall('stage'):
             res, nar = st.find('resource'), (st.findtext('narrative') or '').strip()
             obj = (res.get('object') or '') if res is not None else ''
-            if st.get('type') == 'Action' and nar and (obj.split('.')[-1].lower() in classes or re.match(r'(?i)blue ?prism\.', obj)):
+            if st.get('type') == 'Action' and nar and (obj.split('.')[-1].lower() in classes or re.match(r'(?i)blue ?prism\.', obj)
+                                                        or ('.' not in obj and INTERNAL_CLASS.match(obj))):
                 seen[(obj.lower(), res.get('action'), nar)] += 1
     return {k for k, n in seen.items() if n > 1}
 
@@ -3177,8 +3191,8 @@ def stage_expectations(st, names, procs_by_guid, pages, stock=frozenset()):
 def raw_action_label(obj):
     """The object of an Action stage as the renderings name it, from its `resource@object`: an internal object by its
     family, named with or without its namespace; another object inside the product by its class; any other as written."""
-    by_class = {k.split('.')[-1].lower(): v for k, v in INTERNAL.items()}
-    return by_class.get(obj.split('.')[-1].lower()) or (obj.split('.')[-1] if re.match(r'(?i)blue ?prism\.', obj) else obj)
+    cls, inside = obj.split('.')[-1], re.match(r'(?i)blue ?prism\.', obj)
+    return INTERNAL_BY_CLASS.get(cls.lower()) or (internal_class_family(cls) if inside or '.' not in obj else None) or (cls if inside else obj)
 
 
 def case_expectations(st, ch, names):
